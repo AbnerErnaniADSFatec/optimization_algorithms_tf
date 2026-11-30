@@ -1,5 +1,53 @@
 import numpy as np
 
+def plot_embedding(embedding):
+    bands = list(embedding.keys())
+    values = embedding.values
+    norm = mcolors.Normalize(vmin=values.min(), vmax=values.max())
+    cmap = matplotlib.colormaps["RdYlGn"]
+    fig, ax = plt.subplots(figsize=(12,5))
+    ax.plot(bands, values, color="gray", alpha=0.4)
+    sc = ax.scatter(
+        bands, values,
+        c=values,
+        cmap=cmap,
+        norm=norm,
+        s=80,
+        edgecolors="black"
+    )
+    fig.colorbar(sc, ax=ax, label="Value")
+    ax.set_xlabel("Bands")
+    ax.set_ylabel("Value")
+    ax.set_title("Band Values (Red = Low, Green = High)")
+    plt.xticks(rotation=45)
+    plt.tight_layout()
+    plt.show()
+
+def plot_som_distances_embedding(embedding, values = False):
+    embedding = embedding.values
+    Z = embedding.reshape(8, 8)
+    X, Y = np.meshgrid(np.arange(8), np.arange(8))
+    
+    fig = plt.figure(figsize=(8, 7))
+    ax = fig.add_subplot(111, projection='3d')
+    surf = ax.plot_surface(
+        X, Y, Z,
+        cmap='viridis',
+        edgecolor='k',
+        linewidth=0.5
+    )
+    if values:
+        for i in range(8):
+            for j in range(8):
+                ax.text(j, i, Z[i, j], f"{Z[i,j]:.3f}", fontsize=7)
+    ax.set_xlabel("SOM Column")
+    ax.set_ylabel("SOM Row")
+    ax.set_zlabel("Distance")
+    ax.set_title("3D Map of SOM Distances Embedding")
+    fig.colorbar(surf, shrink=0.6, label="Distance")
+    plt.tight_layout()
+    plt.show()
+
 class SOMFoundationModel:
     def __init__(self, grid_dimensions, input_dimension, metric="euclidean"):
         self.rows, self.cols = grid_dimensions

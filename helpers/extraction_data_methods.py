@@ -3,6 +3,8 @@ import json
 import numpy as np
 import pandas as pd
 from scipy.signal import savgol_filter
+import xarray as xr
+from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
 
 
 def extract_bands_ts(samples, line, bands_to_select):
@@ -213,3 +215,187 @@ def plot_dist(train, val, test):
     plt.show()
 
     return train_size, val_size, test_size
+
+
+def interpolate_and_normalize(data, variables, bands_description):
+    # data tem formato (n_vars, n_time)
+    out = np.empty_like(data, dtype=np.float64)
+    for j, band in enumerate(variables):
+        arr = data[j].astype(np.float64, copy=True)
+        band_metadata = [
+            b for b in bands_description.values()
+            if b.get("common_name") == band
+        ]
+        if band_metadata:
+            missing_value = band_metadata[0].get("nodata")
+            scale = band_metadata[0].get("scale", 1.0)
+            if missing_value is not None:
+                arr = np.where(arr == missing_value, np.nan, arr)
+            arr = arr * scale
+            # Interpolação vetorizada via pandas (bem mais rápida que .apply)
+            s = pd.Series(arr).interpolate(
+                method="linear",
+                limit_direction="forward",
+                order=2,
+            )
+            arr = s.to_numpy()
+        out[j] = arr
+    return out
+
+def cube_to_samples(
+    cube: xr.Dataset,
+    bands_description: dict,
+    compute: bool = True,
+) -> xr.DataArray:
+    variables = list(cube.data_vars)
+    xarr = cube[variables].to_array(dim="variable")
+    if "band" in xarr.dims:
+        xarr = xarr.squeeze("band")
+
+    xarr = xarr.transpose("variable", "time", "x", "y")
+    if xarr.sizes["x"] == 0 or xarr.sizes["y"] == 0:
+        raise ValueError("Grade espacial vazia.")
+
+    # Achata (x, y) em 'pixel' preservando a ordem exata da grade
+    sampled_raw = (
+        xarr.stack(pixel=("x", "y"))
+        .reset_index("pixel")
+        .transpose("pixel", "time", "variable")
+    )
+
+    result = xr.apply_ufunc(
+        interpolate_and_normalize,
+        sampled_raw,
+        input_core_dims=[["variable", "time"]],
+        output_core_dims=[["variable", "time"]],
+        kwargs={
+            "variables": variables,
+            "bands_description": bands_description,
+        },
+        vectorize=True,
+        output_dtypes=[np.float64],
+    ).transpose("pixel", "time", "variable")
+
+    return result.compute() if compute else result
+
+def sample_from_cube(
+    cube: xr.Dataset,
+    bands_description: dict,
+    n_samples: int | None = None,
+    rate: float | None = None,
+    replace: bool = False,
+    seed: int | None = 42,
+    compute: bool = True,
+) -> xr.DataArray:
+    if (n_samples is None) == (rate is None):
+        raise ValueError("Informe exatamente um parâmetro: 'n_samples' ou 'rate'.")
+
+    variables = list(cube.data_vars)
+    xarr = cube[variables].to_array(dim="variable")
+    if "band" in xarr.dims:
+        xarr = xarr.squeeze("band")
+    xarr = xarr.transpose("variable", "time", "x", "y")
+
+    # 1. Sorteia os índices (x, y) ANTES de empilhar/interpolar tudo
+    n_x = xarr.sizes["x"]
+    n_y = xarr.sizes["y"]
+    total = n_x * n_y
+    if total == 0:
+        raise ValueError("Grade espacial vazia.")
+
+    if n_samples is not None:
+        if n_samples <= 0:
+            raise ValueError("'n_samples' deve ser maior que zero.")
+        k = int(n_samples)
+    else:
+        if not (0 < rate <= 1):
+            raise ValueError("'rate' deve estar no intervalo (0, 1].")
+        k = max(1, int(round(total * rate)))
+
+    if not replace and k > total:
+        raise ValueError(
+            f"Solicitadas {k} amostras sem reposição, mas há apenas {total} pixels."
+        )
+
+    rng = np.random.default_rng(seed)
+    flat_idx = np.sort(rng.choice(total, size=k, replace=replace))
+    x_idx, y_idx = np.unravel_index(flat_idx, (n_x, n_y))
+
+    # Seleciona apenas os k pixels sorteados (usando indexação vetorizada por ponto)
+    sampled_raw = xr.DataArray(
+        np.stack([
+            xarr.isel(x=xr.DataArray(x_idx, dims="pixel"), y=xr.DataArray(y_idx, dims="pixel")).values
+            for _ in [0]
+        ], axis=0)[0],
+        dims=["variable", "time", "pixel"],
+        coords={
+            "variable": xarr.coords["variable"],
+            "time": xarr.coords["time"],
+            "x": ("pixel", xarr.coords["x"].values[x_idx]),
+            "y": ("pixel", xarr.coords["y"].values[y_idx]),
+        },
+    ).transpose("pixel", "time", "variable")
+
+    # 2. Aplica a interpolação apenas nos k pixels sorteados
+    result = xr.apply_ufunc(
+        interpolate_and_normalize,
+        sampled_raw,
+        input_core_dims=[["variable", "time"]],
+        output_core_dims=[["variable", "time"]],
+        kwargs={
+            "variables": variables,
+            "bands_description": bands_description,
+        },
+        vectorize=True,
+        output_dtypes=[np.float64],
+    ).transpose("pixel", "time", "variable")
+
+    return result.compute() if compute else result
+
+def generate_train_dataset(samples):
+    train_xarr = samples.transpose("pixel", "time", "variable")
+
+    n_pixels = train_xarr.sizes["pixel"]
+    n_time = train_xarr.sizes["time"]
+    n_vars = train_xarr.sizes["variable"]
+    
+    # Achata (time, variable) por pixel para padronizar
+    X = train_xarr.values.reshape(n_pixels, n_time * n_vars)
+    X = StandardScaler().fit_transform(X)
+
+    return X
+
+def rebuid_xarr(X):
+    # Reconstrói o DataArray exatamente com as dimensões e coordenadas de train_xarr
+    return xr.DataArray(
+        X.reshape(n_pixels, n_time, n_vars),
+        dims=("pixel", "time", "variable"),
+        coords={
+            "pixel": train_xarr.coords["pixel"],
+            "time": train_xarr.coords["time"],
+            "variable": train_xarr.coords["variable"],
+        },
+    )
+
+def rebuild_img_embeddings(cube, embeddings, N):
+    dimensions = (cube.x.shape[0], cube.y.shape[0])
+    result = xr.DataArray(
+        embeddings.reshape(*dimensions, N),
+        dims=("x", "y", "embeddings")
+    )
+
+    img = (
+        result.assign_coords(
+            x=cube.coords["x"].values,
+            y=cube.coords["y"].values,
+        )
+        .rio.write_crs(cube.rio.crs, inplace=False)
+        .transpose("embeddings", "y", "x")
+    )
+    
+    img = img.rio.reproject_match(
+        cube,
+        resampling=Resampling.bilinear,
+    )
+
+    return img  
