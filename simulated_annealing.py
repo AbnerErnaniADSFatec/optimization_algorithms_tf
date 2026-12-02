@@ -3,6 +3,17 @@ import math
 
 import numpy as np
 
+def calcular_alpha_para_interacoes(
+    t_inicial: float,
+    t_final: float,
+    passos_por_temp: int,
+    alvo_interacoes: int = 350,
+) -> float:
+  n_temps_necessarios = math.ceil(alvo_interacoes / max(1, passos_por_temp))
+  razao = t_final / t_inicial
+  alpha = razao ** (1.0 / n_temps_necessarios)
+  return float(alpha)
+
 def neighbourhood(
     solucao: dict,
     espaco_busca: dict,
